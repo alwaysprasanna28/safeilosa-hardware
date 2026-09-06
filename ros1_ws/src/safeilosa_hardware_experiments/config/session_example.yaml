@@ -1,0 +1,26 @@
+experiment_id: box_pushing_primary
+operator_id: operator_01
+task: box_pushing
+target_demos: 50
+model_seed: 7
+optimizer_restarts: 20
+
+# Joint-torque telemetry. The controller must be launched with these; a
+# session collected without them cannot support the torque-governor or
+# certificate-violation results.
+torque:
+  topic: /certified_torque_state
+  # Controller-side parameters, set on the cartesian variable impedance
+  # controller's node, not read by the recorder.
+  publish_certified_torque: true
+  torque_publish_divider: 1     # 1 = full 1 kHz; 10 = 100 Hz
+  # check_torque_stream fails below this.
+  minimum_rate_hz: 900
+
+# Freeze these before collection. The ROS recorder writes raw files locally;
+# GP fitting must be performed by dispatch_queue on the server worker.
+server:
+  ssh_target: hirolab
+  remote_root: /home/prasanna/safeilosa_gp_worker/jobs
+  remote_worker: /home/prasanna/safeilosa_gp_worker/repo/experiments/hardware/remote_worker.py
+  remote_python: /home/prasanna/safeilosa_gp_worker/.venv/bin/python

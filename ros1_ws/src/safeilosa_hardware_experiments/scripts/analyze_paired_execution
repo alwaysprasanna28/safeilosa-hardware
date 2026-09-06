@@ -1,0 +1,4 @@
+#!/usr/bin/env python3
+from _entrypoint import run
+
+run("analyze_paired_execution.py")

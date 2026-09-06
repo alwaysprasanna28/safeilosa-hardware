@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+build/
+devel/
+install/
+log/
+*.egg-info/
+.venv/
+# Experiment output stays out of the code repo; it is large and per-rig.
+hardware_runs/
+experiment1/
+*.npz
+*.pkl
