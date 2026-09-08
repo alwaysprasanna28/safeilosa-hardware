@@ -270,24 +270,46 @@ def _normalized_rbf(phase: float, count: int, width: float) -> np.ndarray:
     return values / max(float(np.sum(values)), np.finfo(float).eps)
 
 
-def _maximum_feasible_scale(
+def _feasible_scale(
     offset: np.ndarray,
     direction: np.ndarray,
     limits: np.ndarray,
-) -> float:
-    """Largest scale in [0, 1] satisfying |offset + scale*direction| <= limits."""
+) -> tuple:
+    """``(scale, feasible)`` for |offset + scale*direction| <= limits.
+
+    A returned scale of 0.0 is ambiguous on its own: it is the answer both when
+    scale 0 is feasible (the offset alone already fits) and when NO scale in
+    [0, 1] fits at all.  The second case means the commanded torque exceeds the
+    declared limit however the slack is contracted, which is an infeasibility to
+    report, not a successful contraction.  The boolean separates them.
+    """
     lower, upper = 0.0, 1.0
     for base, slope, limit in zip(offset, direction, limits):
         if abs(slope) < 1e-12:
             if abs(base) > limit:
-                return 0.0
+                return 0.0, False
             continue
         first = (-limit - base) / slope
         second = (limit - base) / slope
         joint_lower, joint_upper = sorted((first, second))
         lower = max(lower, joint_lower)
         upper = min(upper, joint_upper)
-    return float(np.clip(upper, 0.0, 1.0)) if lower <= upper else 0.0
+    if lower > upper or upper < 0.0:
+        return 0.0, False
+    return float(np.clip(upper, 0.0, 1.0)), True
+
+
+def _maximum_feasible_scale(
+    offset: np.ndarray,
+    direction: np.ndarray,
+    limits: np.ndarray,
+) -> float:
+    """Largest scale in [0, 1] satisfying |offset + scale*direction| <= limits.
+
+    Kept for callers that only need the scale.  Prefer :func:`_feasible_scale`
+    when the difference between "contracted to zero" and "infeasible" matters.
+    """
+    return _feasible_scale(offset, direction, limits)[0]
 
 
 def _project_between_spd_bounds(
@@ -367,6 +389,10 @@ class PaperSafeILoSALayer(SafeILoSALayer):
         self.phase = 0.0
         self.beta = 1.0
         self.wrench_clamp_scale = 1.0
+        # Whether the last evaluation found ANY admissible scale.  A scale of
+        # 0.0 with feasible=False is an unmet torque limit, not a contraction.
+        self.governor_feasible = True
+        self.clamp_feasible = True
         self.anti_windup_state = 0.0
         self.previous_executed_D = self.D.copy()
 
@@ -454,7 +480,9 @@ class PaperSafeILoSALayer(SafeILoSALayer):
         force_direction = -extra_D @ velocity
         torque_offset = jacobian.T @ force_offset + bias
         torque_direction = jacobian.T @ force_direction
-        return _maximum_feasible_scale(torque_offset, torque_direction, limits)
+        scale, feasible = _feasible_scale(torque_offset, torque_direction, limits)
+        self.governor_feasible = feasible
+        return scale
 
     def _energy_scale(self, velocity) -> tuple:
         """Fade the driving wrench as the task-space kinetic energy fills its budget.
@@ -515,11 +543,13 @@ class PaperSafeILoSALayer(SafeILoSALayer):
             - D @ np.asarray(velocity, dtype=float)
         )
         task_torque = np.asarray(jacobian, dtype=float).T @ task_force
-        return _maximum_feasible_scale(
+        scale, feasible = _feasible_scale(
             np.asarray(torque_bias, dtype=float),
             task_torque,
             np.asarray(torque_limits, dtype=float),
         )
+        self.clamp_feasible = feasible
+        return scale
 
     def step(
         self,
@@ -552,6 +582,7 @@ class PaperSafeILoSALayer(SafeILoSALayer):
             self.dimension
         )
         extra_D = damping_factor @ damping_factor.T
+        self.governor_feasible = True
         self.beta = (
             self._governor(
                 base_D,
@@ -666,6 +697,7 @@ class PaperSafeILoSALayer(SafeILoSALayer):
         sampled_K_dot = (self.K - previous_K) / config.dt
 
         energy_scale, kinetic_energy = self._energy_scale(velocity)
+        self.clamp_feasible = True
         self.wrench_clamp_scale = (
             self._clamp_scale(
                 self.K,
@@ -699,6 +731,8 @@ class PaperSafeILoSALayer(SafeILoSALayer):
         self.last_diagnostics = {
             "kinetic_energy_J": kinetic_energy,
             "energy_scale": energy_scale,
+            "governor_feasible": float(self.governor_feasible),
+            "clamp_feasible": float(self.clamp_feasible),
             "certificate_stiffness_residual": float(
                 np.max(np.linalg.eigvalsh(executed_residual))
             ),

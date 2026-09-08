@@ -95,6 +95,7 @@ class TorqueTelemetry:
         self._overflowed = False
         self._lock = threading.Lock()
         self._latest = None
+        self._latest_time = None
         self._received_total = 0
         self._first_message_event = threading.Event()
         self._subscriber = None
@@ -149,6 +150,17 @@ class TorqueTelemetry:
             self.tau_limit = np.asarray(message.tau_limit, dtype=float)
             self.tau_rate_limit = np.asarray(message.tau_rate_limit, dtype=float)
         self._latest = message
+        # Retain WHEN this sample arrived.  ``latest_row`` must not stamp a held
+        # message with the time it was read, or a stale sample looks fresh to
+        # every consumer that checks its age.
+        #
+        # These are two assignments, so a reader can pair message N with the
+        # timestamp of N+1 and underestimate the age by one message period.
+        # That only happens while the callback is firing -- i.e. while the
+        # stream is live and nothing is stale.  When the stream stops, both
+        # fields freeze together and the reported age is exact, which is the
+        # case the freshness check exists for.
+        self._latest_time = row_time
         if not self._first_message_event.is_set():
             self._first_message_event.set()
         if not self._recording:
@@ -186,8 +198,24 @@ class TorqueTelemetry:
     def overflowed(self) -> bool:
         return self._overflowed
 
+    @property
+    def latest_age_s(self):
+        """Seconds since the retained sample arrived, or ``None`` if none has.
+
+        Callers that act on the sample must check this: the subscriber holds the
+        last message indefinitely, so presence is not freshness.
+        """
+        received = self._latest_time
+        if self._latest is None or received is None:
+            return None
+        return float(time.monotonic() - received[0])
+
     def latest_row(self):
         """Latest sample as a flat row, or ``None`` before the first message.
+
+        Column 0 is the monotonic time the sample was RECEIVED, not the time
+        this method was called, so :attr:`latest_age_s` and any downstream age
+        check refer to the sample rather than to the read.
 
         Used to attach a torque sample to each low-rate kinematic sample so the
         two streams can be cross-checked; the full-rate arrays from
@@ -197,9 +225,14 @@ class TorqueTelemetry:
         if message is None:
             return None
         row = np.empty(_WIDTH, dtype=float)
-        row[0] = time.monotonic()
-        stamp = message.header.stamp
-        row[1] = float(stamp.secs) + float(stamp.nsecs) * 1e-9
+        received = self._latest_time
+        if received is None:
+            stamp = message.header.stamp
+            received = (
+                time.monotonic(),
+                float(stamp.secs) + float(stamp.nsecs) * 1e-9,
+            )
+        row[0], row[1] = received
         offset = 2
         for name, size in _VECTOR_FIELDS:
             row[offset : offset + size] = getattr(message, name)

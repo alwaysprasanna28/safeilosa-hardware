@@ -98,9 +98,13 @@ def main() -> None:
     robot.connect_ROS(use_dynamic_reconfigure=True, record_torque=not args.no_torque)
     rospy.sleep(args.connect_wait_s)
     if not args.no_torque:
-        # The governor and the wrench clamp act during this pass and nowhere
-        # else, so a correction run without torque telemetry cannot support
-        # the actuator-feasibility results. Refuse it up front.
+        # This pass does NOT attach CertifiedExecution: it is the ILoSA teaching
+        # and data-collection run, so neither the governor nor the wrench clamp
+        # acts here.  Torque telemetry is recorded so the session has the
+        # actuator record that run_paired_execution.py needs, and because a
+        # correction run without it cannot support any feasibility claim later.
+        # (The wrench clamp is not applied on any path today; see
+        # hardware code audit, finding H1, in the main research repository.)
         robot.connect_torque_telemetry(timeout_s=args.torque_wait_s, required=True)
         print("torque telemetry live on {}".format(robot.torque_telemetry.topic))
     robot.Delta = bundle["Delta"]

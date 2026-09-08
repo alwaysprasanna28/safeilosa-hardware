@@ -181,9 +181,15 @@ rosrun safeilosa_hardware_experiments run_live_ilosa_corrections \
 The live controller updates the ILoSA GP in memory. It writes exact correction
 transactions only after the controller stops, together with
 `interactive/execution_torque.npz`: the full-rate torque capture over the whole
-execution window, which is where the governor and the wrench clamp actually
-act. Correction transactions carry `control_step` and `time_monotonic_s` so
-they can be located in that stream.
+execution window. Correction transactions carry `control_step` and
+`time_monotonic_s` so they can be located in that stream.
+
+This teaching pass runs the plain ILoSA path and attaches no certified
+execution layer, so neither the governor nor the wrench clamp acts here — the
+torque capture is the actuator record for later analysis, not evidence of a
+governed run. The wrench clamp is currently computed but not applied on any
+path; see finding H1 of the hardware code audit in the main research
+repository.
 
 Once a session is collected, compute the two columns that Table III currently
 omits:

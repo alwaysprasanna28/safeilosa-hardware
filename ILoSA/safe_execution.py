@@ -43,6 +43,11 @@ COMMAND_TOPIC = "/cartesian_impedance_command"
 UNCERTIFIED = 0
 CERTIFIED = 1
 
+# The certified layer runs at 100 Hz, so a torque sample older than a few
+# control periods describes state the robot has already left.  Presence of a
+# retained message is not freshness: the subscriber holds the last one forever.
+DEFAULT_MAX_TELEMETRY_AGE_S = 0.05
+
 
 class ImpedanceCommandPublisher:
     """Publishes stiffness and damping together, once per control step."""
@@ -120,7 +125,8 @@ class CertifiedExecution:
     label = "safeilosa"
 
     def __init__(self, publisher, telemetry, config, initial_stiffness,
-                 shaped_inertia=None, control_steps=None):
+                 shaped_inertia=None, control_steps=None,
+                 max_telemetry_age_s=DEFAULT_MAX_TELEMETRY_AGE_S):
         from experiments.safeilosa_core import PaperSafeILoSALayer
 
         initial = np.asarray(initial_stiffness, dtype=float).reshape(3)
@@ -129,20 +135,86 @@ class CertifiedExecution:
         self.config = config
         self.dimension = 3
         H = np.eye(3) if shaped_inertia is None else np.asarray(shaped_inertia, float)
+        if H.shape != (3, 3):
+            raise ValueError("shaped_inertia must be 3x3")
+        off_diagonal = np.abs(H - np.diag(np.diag(H)))
+        # Tolerance admits float round-trip noise but not real coupling.
+        if np.any(off_diagonal > 1e-9 * max(1.0, float(np.max(np.abs(H))))):
+            # The command transport carries diagonal gains only, and the adapter
+            # publishes np.diag(D).  A non-diagonal H produces damping whose
+            # off-diagonal entries would be silently dropped on the way to the
+            # robot, so the executed impedance would not be the certified one.
+            raise ValueError(
+                "shaped_inertia must be diagonal: CartesianImpedanceCommand "
+                "carries diagonal gains, so off-diagonal damping cannot be sent"
+            )
         self.layer = PaperSafeILoSALayer(
             H, np.diag(np.maximum(initial, 1.0)), config
         )
         self.control_steps = control_steps
+        self.max_telemetry_age_s = (
+            None if max_telemetry_age_s is None else float(max_telemetry_age_s)
+        )
         self.step_index = 0
         self.steps_without_telemetry = 0
+        self.steps_with_stale_telemetry = 0
+        self.steps_infeasible = 0
+        self.stale_reason = ""  # set by every _governor_inputs() call
+        # Set by :meth:`notify_correction`; consumed by the NEXT command, which
+        # matches the GP convention in ``ILoSA.Replay_Control``: a correction
+        # lands after the step that was commanded with the pre-correction model,
+        # so it first influences the following step.
+        self._correction_pending = False
+        self.corrections_seen = 0
         self.history: list[dict] = []
 
+    def notify_correction(self) -> None:
+        """Record that a user correction landed; the next command adapts.
+
+        Without this the execution layer never sees ``feedback_active=True``,
+        the adaptation parameters stay at zero, and the learned factors ``L``
+        and ``L_D`` remain identically zero -- which also leaves the governor's
+        beta multiplying a zero damping slack, i.e. inert.
+        """
+        self._correction_pending = True
+        self.corrections_seen += 1
+
     def _governor_inputs(self):
-        """Latest Jacobian, error, velocity, bias and limits, or all None."""
+        """Latest Jacobian, error, velocity, bias and limits, or all None.
+
+        Returns ``None`` when the sample is absent, older than
+        ``max_telemetry_age_s``, or not finite.  A held message is not a fresh
+        measurement, and acting on one would compute a feasibility scale from
+        state the robot has already left.  ``self.stale_reason`` records which
+        of those applied so the trial record distinguishes them.
+        """
+        self.stale_reason = ""
         if self.telemetry is None:
+            self.stale_reason = "no telemetry"
             return None
         row = self.telemetry.latest_row()
-        if row is None or self.telemetry.tau_limit is None:
+        if row is None:
+            self.stale_reason = "no sample"
+            return None
+        if self.telemetry.tau_limit is None:
+            self.stale_reason = "no torque limits"
+            return None
+        if self.max_telemetry_age_s is not None:
+            age = getattr(self.telemetry, "latest_age_s", None)
+            if age is None:
+                # Fail closed: a freshness budget was requested but this
+                # telemetry cannot report age, so the check cannot be made.
+                # Skipping it silently would leave the governor unguarded.
+                self.stale_reason = "age unavailable"
+                return None
+            if age > self.max_telemetry_age_s:
+                self.stale_reason = "stale ({:.3f} s)".format(age)
+                return None
+        if not np.all(np.isfinite(row)):
+            self.stale_reason = "non-finite sample"
+            return None
+        if not np.all(np.isfinite(self.telemetry.tau_limit)):
+            self.stale_reason = "non-finite torque limits"
             return None
         from ILoSA.torque_telemetry import unpack_rows
 
@@ -160,13 +232,28 @@ class CertifiedExecution:
         inputs = self._governor_inputs()
         if inputs is None:
             self.steps_without_telemetry += 1
+            if self.stale_reason.startswith("stale"):
+                self.steps_with_stale_telemetry += 1
             inputs = {}
         phase = (
             None
             if not self.control_steps
             else (self.step_index % self.control_steps) / float(self.control_steps)
         )
-        result = self.layer.step(stiffness_intent, phase=phase, **inputs)
+        feedback_active = self._correction_pending
+        self._correction_pending = False
+        result = self.layer.step(
+            stiffness_intent,
+            phase=phase,
+            feedback_active=feedback_active,
+            **inputs
+        )
+        diagnostics = result["diagnostics"]
+        feasible = bool(
+            diagnostics.get("governor_feasible", 1.0)
+        ) and bool(diagnostics.get("clamp_feasible", 1.0))
+        if inputs and not feasible:
+            self.steps_infeasible += 1
         executed = np.diag(result["K"])
         damping = np.diag(result["D"])
         rotational = float(rotational_stiffness)
@@ -181,9 +268,22 @@ class CertifiedExecution:
                 "K": executed.copy(),
                 "D": damping.copy(),
                 "beta": float(result["beta"]),
+                # The wrench clamp and the energy scale are COMPUTED here and
+                # are not carried into the published gains or into the C++
+                # Cartesian torque law, so no clamping acts on the robot.  The
+                # historical key names are kept for downstream consumers; the
+                # *_applied companions record that nothing was applied.  See
+                # hardware code audit, finding H1, in the main research repo.
                 "wrench_clamp_scale": float(result["wrench_clamp_scale"]),
+                "wrench_clamp_applied": 0.0,
                 "energy_scale": float(result["energy_scale"]),
+                "energy_scale_applied": 0.0,
+                "feedback_active": float(feedback_active),
                 "governor_active": bool(inputs),
+                "governor_feasible": float(
+                    diagnostics.get("governor_feasible", 1.0)
+                ),
+                "clamp_feasible": float(diagnostics.get("clamp_feasible", 1.0)),
                 "certificate_residual": float(
                     result["diagnostics"]["certificate_stiffness_residual"]
                 ),

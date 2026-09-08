@@ -99,6 +99,30 @@ def trial_metrics(trial_dir: Path, control_dt: float) -> dict:
 # --------------------------------------------------------------------------
 
 
+def average_ranks(values: np.ndarray) -> np.ndarray:
+    """Ranks of ``values`` with tied entries sharing their mean rank.
+
+    ``argsort(argsort(x))`` assigns ORDINAL ranks, which breaks ties by input
+    position.  For signed-rank statistics that is wrong twice over: the test
+    statistic depends on the order the pairs happen to be listed in, and the
+    null distribution no longer matches the ranks actually used.
+    """
+    values = np.asarray(values, dtype=float)
+    order = np.argsort(values, kind="mergesort")
+    sorted_values = values[order]
+    ranks = np.empty(values.shape[0], dtype=float)
+    start = 0
+    while start < len(sorted_values):
+        stop = start
+        while stop + 1 < len(sorted_values) and (
+            sorted_values[stop + 1] == sorted_values[start]
+        ):
+            stop += 1
+        ranks[order[start : stop + 1]] = 0.5 * (start + stop) + 1.0
+        start = stop + 1
+    return ranks
+
+
 def wilcoxon_signed_rank(differences: np.ndarray) -> dict:
     """Two-sided Wilcoxon signed-rank test.
 
@@ -111,35 +135,66 @@ def wilcoxon_signed_rank(differences: np.ndarray) -> dict:
     n = len(nonzero)
     if n < 1:
         return {"n": 0, "p_value": float("nan"), "method": "none (all differences zero)"}
-    try:
-        from scipy.stats import wilcoxon
+    absolute = np.abs(nonzero)
+    tied = bool(len(np.unique(absolute)) != len(absolute))
+    if np.all(nonzero > 0.0) or np.all(nonzero < 0.0):
+        # Every nonzero difference has the same sign, so W = min(W+, W-) = 0 and
+        # the two-sided conditional p-value is closed form: of the 2**m equally
+        # likely sign assignments exactly two are this extreme.  Exact for any
+        # m, unaffected by tied absolute ranks, and computable where sign
+        # enumeration is not.  This is the calibration the manuscript reports.
+        return {"n": n, "statistic": 0.0,
+                "p_value": float(2.0 ** (1 - n)),
+                "zeros_dropped": int(np.sum(differences == 0.0)),
+                "tied_absolute_differences": tied,
+                "method": "exact conditional sign-flip (one-signed differences)"}
+    # With tied absolute differences a library "exact" option is not exact: the
+    # tabulated distribution assumes distinct ranks.  For a tractable number of
+    # nonzero pairs, enumerate the sign assignments over the AVERAGE ranks that
+    # are actually used, which is exact conditional on the observed ranks and is
+    # the calibration the manuscript reports.  Fall through to it below.
+    if not (tied and n <= 20):
+        try:
+            from scipy.stats import wilcoxon
 
-        statistic, p_value = wilcoxon(nonzero, alternative="two-sided")
-        return {"n": n, "statistic": float(statistic), "p_value": float(p_value),
-                "method": "scipy wilcoxon"}
-    except ImportError:
-        pass
-    ranks = np.argsort(np.argsort(np.abs(nonzero))) + 1.0
+            statistic, p_value = wilcoxon(nonzero, alternative="two-sided")
+            return {"n": n, "statistic": float(statistic),
+                    "p_value": float(p_value),
+                    "zeros_dropped": int(np.sum(differences == 0.0)),
+                    "tied_absolute_differences": tied,
+                    "method": "scipy wilcoxon (auto calibration)"}
+        except ImportError:
+            pass
+    ranks = average_ranks(absolute)
     observed = float(np.sum(ranks[nonzero > 0]))
+    centre = float(ranks.sum()) / 2.0
+    _, tie_counts = np.unique(absolute, return_counts=True)
     if n > 20:
-        mean = n * (n + 1) / 4.0
-        std = np.sqrt(n * (n + 1) * (2 * n + 1) / 24.0)
+        # Tie correction: repeated absolute differences reduce the variance of
+        # the signed-rank sum.  Omitting it inflates z and understates p.
+        variance = n * (n + 1) * (2 * n + 1) / 24.0
+        variance -= float(np.sum(tie_counts ** 3 - tie_counts)) / 48.0
         from math import erfc, sqrt
 
-        z = (observed - mean) / std
+        z = (observed - centre) / np.sqrt(variance)
         return {"n": n, "statistic": observed,
                 "p_value": float(erfc(abs(z) / sqrt(2.0))),
-                "method": "normal approximation"}
+                "zeros_dropped": int(np.sum(differences == 0.0)),
+                "tied_absolute_differences": tied,
+                "method": "normal approximation (tie-corrected)"}
     total = 0
     extreme = 0
+    threshold = abs(observed - centre)
     for mask in range(1 << n):
         signs = np.array([(mask >> i) & 1 for i in range(n)], dtype=float)
         value = float(np.sum(ranks[signs > 0]))
         total += 1
-        if abs(value - n * (n + 1) / 4.0) >= abs(observed - n * (n + 1) / 4.0):
+        if abs(value - centre) >= threshold - 1e-12:
             extreme += 1
     return {"n": n, "statistic": observed, "p_value": extreme / total,
-            "method": "exact permutation"}
+            "zeros_dropped": int(np.sum(differences == 0.0)),
+            "tied_absolute_differences": tied,
+            "method": "exact sign enumeration on average ranks"}
 
 
 def rank_biserial(differences: np.ndarray) -> float:
@@ -148,7 +203,7 @@ def rank_biserial(differences: np.ndarray) -> float:
     nonzero = differences[differences != 0.0]
     if len(nonzero) == 0:
         return 0.0
-    ranks = np.argsort(np.argsort(np.abs(nonzero))) + 1.0
+    ranks = average_ranks(np.abs(nonzero))
     total = ranks.sum()
     return float((ranks[nonzero > 0].sum() - ranks[nonzero < 0].sum()) / total)
 
