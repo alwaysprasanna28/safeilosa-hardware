@@ -230,12 +230,24 @@ def apply_transaction_live(robot, transaction: dict, tolerance: float = 1e-8) ->
 def make_step_hook(
     robot, schedule: dict[int, list[dict]], applied: list[int]
 ) -> Callable[[int], None]:
-    """Injector passed to ``ILoSA.Replay_Control`` as ``on_step``."""
+    """Injector passed to ``ILoSA.Replay_Control`` as ``on_step``.
+
+    A correction updates the GPs *and* notifies the execution layer, so the
+    certified arm adapts its discretionary slack exactly where the original
+    session had a correction.  Both effects land after the current command and
+    first influence the next one, which is the convention ``Replay_Control``
+    documents.  Without the notification the adaptation parameters stay at
+    zero for the whole trial and the learned factors are identically zero.
+    """
 
     def on_step(index: int) -> None:
         for transaction in schedule.get(index, ()):
             apply_transaction_live(robot, transaction)
             applied.append(index)
+            layer = getattr(robot, "execution_layer", None)
+            notify = getattr(layer, "notify_correction", None)
+            if notify is not None:
+                notify()
 
     return on_step
 
